@@ -453,26 +453,49 @@ class ClientTest {
         try {
             server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(401))
             server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(401))
-            val waits = java.util.concurrent.CopyOnWriteArrayList<Long>()
-            val rejectedArgs = java.util.concurrent.CopyOnWriteArrayList<String?>()
+            val firstWait = CompletableDeferred<Long>()
+            val gate = CompletableDeferred<Unit>()
+            val firstRejected = CompletableDeferred<String?>()
+            val secondRejected = CompletableDeferred<String?>()
+            val calls = java.util.concurrent.atomic.AtomicInteger(0)
             val policy = RetryPolicy(initialDelayMillis = 25, maxDelayMillis = 50, multiplier = 2.0)
             val custom = TransmitClient(
                 baseUrl = server.url("/").toString(),
                 dispatcher = Dispatchers.IO,
                 retryPolicy = policy,
-                waitForRetry = { waits += it },
-                tokenProvider = { rejected -> rejectedArgs += rejected; if (rejected == null) "bad" else "good" },
+                waitForRetry = {
+                    if (firstWait.complete(it)) gate.await()
+                    else awaitCancellation()
+                },
+                tokenProvider = { rejected ->
+                    when (calls.getAndIncrement()) {
+                        0 -> { firstRejected.complete(rejected); "bad" }
+                        else -> { secondRejected.complete(rejected); "good" }
+                    }
+                },
             )
             custom.connect()
-            withTimeout(5_000) { while (waits.isEmpty()) delay(10) }
-            assertEquals(listOf(25L), waits.toList())
-            assertNull(rejectedArgs.first())
-            assertTrue("bad" in rejectedArgs)
+            assertEquals(25L, withTimeout(5_000) { firstWait.await() })
+            assertNull(withTimeout(5_000) { firstRejected.await() })
+            gate.complete(Unit)
+            assertEquals("bad", withTimeout(5_000) { secondRejected.await() })
             custom.close(); custom.awaitClosed()
 
-            val defaults = TransmitClient(baseUrl = server.url("/").toString(), dispatcher = Dispatchers.IO)
-            defaults.connect()
-            defaults.close(); defaults.awaitClosed()
+            val defaultServer = okhttp3.mockwebserver.MockWebServer(); defaultServer.start()
+            try {
+                defaultServer.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(401))
+                defaultServer.enqueue(okhttp3.mockwebserver.MockResponse().setHeader("Content-Type", "text/event-stream").setBody(": ping\n\n"))
+                val defaults = TransmitClient(baseUrl = defaultServer.url("/").toString(), dispatcher = Dispatchers.IO)
+                try {
+                    defaults.connect()
+                    assertNotNull(defaultServer.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS))
+                    assertNotNull(defaultServer.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS))
+                } finally {
+                    defaults.close(); defaults.awaitClosed()
+                }
+            } finally {
+                defaultServer.shutdown()
+            }
         } finally {
             server.shutdown()
         }
