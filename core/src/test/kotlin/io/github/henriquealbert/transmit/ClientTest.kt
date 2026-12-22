@@ -448,7 +448,7 @@ class ClientTest {
         f.close()
     }
 
-    @Test fun `public test seam constructor exposes dispatcher retry policy and delay`() = runBlocking {
+    @Test fun `public test seam constructor exposes dispatcher retry policy and delay`() = runBlocking<Unit> {
         val server = okhttp3.mockwebserver.MockWebServer(); server.start()
         try {
             server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(401))
