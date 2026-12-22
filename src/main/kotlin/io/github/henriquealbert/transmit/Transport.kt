@@ -18,19 +18,28 @@ import okhttp3.sse.EventSources
 class HttpStatusException(val statusCode: Int) : IOException("HTTP $statusCode")
 class ClientClosedException : IllegalStateException("Transmit client is closed")
 
-internal class Requests(baseUrl: String, private val queryKey: String?, private val token: suspend () -> String?) {
+internal class Requests(
+    baseUrl: String,
+    private val queryKey: String?,
+    private val token: suspend (rejectedToken: String?) -> String?,
+) {
     private val base = baseUrl.toHttpUrl().also {
         require(it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null) {
             "Base URL must not contain credentials, a query, or a fragment"
         }
     }
 
-    suspend fun create(action: String, uid: String, channel: String? = null): Request {
-        val credential = token()
+    suspend fun create(
+        action: String,
+        uid: String,
+        channel: String? = null,
+        rejectedToken: String? = null,
+    ): Pair<Request, String?> {
+        val credential = token(rejectedToken)
         val url = base.newBuilder().addPathSegments("__transmit/$action")
         if (channel == null) url.addQueryParameter("uid", uid)
         if (queryKey != null && credential != null) url.addQueryParameter(queryKey, credential)
-        return Request.Builder().url(url.build()).apply {
+        val request = Request.Builder().url(url.build()).apply {
             if (channel == null) header("Accept", "text/event-stream")
             if (credential != null) header("Authorization", "Bearer $credential")
             if (channel != null) post(buildJsonObject {
@@ -38,6 +47,7 @@ internal class Requests(baseUrl: String, private val queryKey: String?, private 
                 put("channel", channel)
             }.toString().toRequestBody("application/json".toMediaType()))
         }.build()
+        return request to credential
     }
 }
 

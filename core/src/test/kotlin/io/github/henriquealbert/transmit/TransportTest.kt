@@ -58,7 +58,7 @@ class TransportTest {
                 .setBody(": ping\n\n"))
             val requests = Requests(server.url("/").toString(), null) { null }
             val opened = CompletableDeferred<Unit>()
-            stream = transport.open(requests.create("events", "stream"), object : EventSourceListener() {
+            stream = transport.open(requests.create("events", "stream").first, object : EventSourceListener() {
                 override fun onOpen(eventSource: EventSource, response: Response) { opened.complete(Unit) }
                 override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                     opened.completeExceptionally(t ?: IOException("SSE failed"))
@@ -68,7 +68,7 @@ class TransportTest {
             assertNull(server.takeRequest(5, TimeUnit.SECONDS)!!.getHeader("Cookie"))
             for (action in listOf("subscribe", "unsubscribe")) {
                 server.enqueue(MockResponse().setResponseCode(204))
-                transport.send(requests.create(action, "stream", "chat"))
+                transport.send(requests.create(action, "stream", "chat").first)
                 val post = server.takeRequest(5, TimeUnit.SECONDS)!!
                 assertEquals("POST", post.method)
                 assertEquals("/__transmit/$action", post.path)
