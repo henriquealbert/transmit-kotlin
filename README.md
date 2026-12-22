@@ -24,7 +24,22 @@ dependencies {
 }
 ```
 
-Apply the Kotlin serialization plugin in your application when using `@Serializable` payloads. Maven Central publication is a future option; this release is distributed through JitPack only.
+Apply the Kotlin serialization plugin in your application when using `@Serializable` payloads. Maven Central publication configuration is included; this release is currently distributed through JitPack until Sonatype credentials are configured.
+
+### Using OkHttp 5.x
+
+This library compiles against OkHttp **4.12.0** by default. Applications using OkHttp **5.x** must align `okhttp` and `okhttp-sse` with the OkHttp BOM (mixing `okhttp:5.x` with `okhttp-sse:4.12.0` fails at runtime because `okhttp3.internal.Util` moved):
+
+```kotlin
+dependencies {
+    implementation(platform("com.squareup.okhttp3:okhttp-bom:5.3.2"))
+    implementation("com.squareup.okhttp3:okhttp")
+    implementation("com.squareup.okhttp3:okhttp-sse")
+    implementation("com.github.henriquealbert:transmit-kotlin:0.1.5")
+}
+```
+
+CI runs `:core:test -PokhttpVersion=5.3.2` to verify compatibility with OkHttp 5.3.2.
 
 ## Receive messages
 
@@ -80,13 +95,35 @@ Observe `client.state: StateFlow<TransmitClient.State>` and `client.lastError: S
 
 Configure authentication and native-client CSRF rules on all three server endpoints. The provider only authenticates Transmit requests, not your application's own HTTP calls.
 
+### Rejection-aware token provider, retry policy, and test seams
+
+A public constructor exposes a rejection-aware `tokenProvider: suspend (rejectedToken: String?) -> String?`, a configurable `RetryPolicy` (initial delay, cap, multiplier, and downward jitter ratio), a `CoroutineDispatcher`, and a `waitForRetry` delay function for deterministic tests. After a 401 or 403 on an SSE stream or subscribe POST, the next `tokenProvider` invocation receives the rejected token; normal requests pass `null`.
+
+```kotlin
+val client = TransmitClient(
+    baseUrl = "https://api.example.com",
+    dispatcher = Dispatchers.IO,
+    retryPolicy = RetryPolicy(
+        initialDelayMillis = 1_000L,
+        maxDelayMillis = 30_000L,
+        multiplier = 2.0,
+        jitterRatio = 0.2, // Default is 0.0 (no jitter).
+    ),
+    tokenProvider = { rejectedToken ->
+        credentials.validAccessToken(rejectedToken)
+    },
+)
+```
+
+Defaults preserve the existing behavior: 1, 2, 4, 8, 16, 30 second backoff with no jitter. The original constructors remain unchanged for source and binary compatibility.
+
 ## Connection behavior
 
 - `connect()` schedules opening without a channel. Wait for `state` to become `Connected` when readiness matters; this acknowledges the SSE connection, not any channel subscription.
 - Each SSE stream has its own UUID `uid`. `client.uid` exposes the current stream's UID and changes when reconnect or authentication refresh replaces that stream. Subscribe and unsubscribe requests use that stream's UID. Do not use it as a persistent client or user identity. Versions through 0.1.3 reused the UID across streams; late cleanup of an older stream could then erase the replacement's subscription mapping, causing HTTP 400 with Transmit 3 or an unregistered subscription with Transmit 2.
 - Sticky-cookie load balancers work out of the box: stream and subscription requests share a thread-safe, in-memory cookie jar per client, with no persistence. A supplied OkHttp client with `NO_COOKIES` gets a derived client with this jar; a custom jar is used unchanged.
 - SSE uses `GET {base}/__transmit/events?uid=…`. Subscribe and unsubscribe use POST JSON `{ "uid": "…", "channel": "…" }`, only while the stream is open.
-- Reconnect delays are **1, 2, 4, 8, 16, 30 seconds**, capped at 30. A successful stream open resets the delay, including quiet streams with no data events. Reopening restores every channel that still has collectors. Explicit credential refresh cancels the current stream or retry delay and reopens immediately with fresh credentials, without waiting for backoff.
+- Reconnect delays default to **1, 2, 4, 8, 16, 30 seconds**, capped at 30, with no jitter (`RetryPolicy.Default`). A successful stream open resets the delay, including quiet streams with no data events. Reopening restores every channel that still has collectors. A subscribe POST that fails with a network error stays pending and is retried on the next open; a subscribe POST that fails with HTTP 400 reopens the stream once with a fresh UID before failing the channel if the retry also returns 400. Explicit credential refresh cancels the current stream or retry delay and reopens immediately with fresh credentials, without waiting for backoff.
 - Transmit does not replay messages lost while disconnected. Backends implementing replay or redelivery may produce **duplicate events after resubscribe**. Include a stable `seq` and deduplicate within its channel scope; never reuse that sequence across backend restarts in the same scope.
 - Base URLs may have a path prefix but must not contain credentials, query parameters, or fragments. Use HTTPS in production.
 - `close()` cancels the owned coroutine scope, SSE call, retry delay, and pending POSTs, and ends consumers. Closing the SSE connection lets Adonis remove that client's server subscriptions. It does not wait for cleanup POSTs while offline. `awaitClosed()` waits for cancellation to settle; create a new client to start again.
@@ -219,6 +256,22 @@ The v6 override leaves the committed v7 manifest and lockfile intact; its transi
 Kover enforces **100% library line coverage** across all production Kotlin sources, with no source exclusions. A missing line fails `:core:koverVerify`; the gate aggregates unit and integration tests. Branch/instruction counts are also available in `core/build/reports/kover/report.xml`. Example UI and the JavaScript fixtures are outside the library coverage metric. CI builds the AAR and Compose example, runs both suites, verifies coverage, and uploads test/coverage reports and the example APK.
 
 See [Examples](Examples/README.md) for running the Compose app and its Adonis backend.
+
+## Publishing to Maven Central
+
+`build.gradle.kts` includes Maven Central-ready POM metadata (developers, SCM connection URLs, license, sources JAR, and Javadoc JAR) and conditional GPG signing / Central Portal repository configuration. No credentials or secrets are stored in the repository. Local, CI, and JitPack builds continue to work without any signing or Sonatype configuration.
+
+To publish a release once the Maven Central namespace is verified:
+
+1. Set the following environment variables (or equivalent Gradle properties):
+   - `MAVEN_CENTRAL_USERNAME` (`-PmavenCentralUsername`)
+   - `MAVEN_CENTRAL_PASSWORD` (`-PmavenCentralPassword`)
+   - `SIGNING_KEY` (`-PsigningKey`) — ASCII-armored PGP private key
+   - `SIGNING_PASSWORD` (`-PsigningPassword`)
+2. Override the group ID if publishing under your verified reverse-DNS namespace (defaults to `com.github.henriquealbert` for JitPack):
+   ```sh
+   ./gradlew publishReleasePublicationToCentralRepository -PpublishingGroup=io.github.henriquealbert
+   ```
 
 ## License
 

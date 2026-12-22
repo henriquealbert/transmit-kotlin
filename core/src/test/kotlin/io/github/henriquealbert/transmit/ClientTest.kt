@@ -38,10 +38,21 @@ class ClientTest {
         }
         fun response(code: Int = 200) = Response.Builder().request(sources.last().request()).protocol(Protocol.HTTP_1_1).code(code).message("test").build()
     }
-    class Fixture(val scope: TestScope, owner: CoroutineScope? = null, token: suspend () -> String? = { null }) {
+    class Fixture(
+        val scope: TestScope,
+        owner: CoroutineScope? = null,
+        retryPolicy: RetryPolicy = RetryPolicy.Default,
+        token: suspend (rejectedToken: String?) -> String? = { null },
+    ) {
         val transport = FakeTransport()
         val waits = mutableListOf<Long>()
-        val client = TransmitClient(Requests("https://example.com", null, token), transport, StandardTestDispatcher(scope.testScheduler), owner) {
+        val client = TransmitClient(
+            Requests("https://example.com", null, token),
+            transport,
+            StandardTestDispatcher(scope.testScheduler),
+            owner,
+            retryPolicy,
+        ) {
             waits += it; delay(it)
         }
         fun start() { client.connect(); scope.runCurrent(); transport.opened(); scope.runCurrent() }
@@ -51,20 +62,21 @@ class ClientTest {
 
     @Test fun `URL requests preserve prefix and credentials safely`() = runTest {
         val requests = Requests("https://example.com/api/", "access_token") { "a +&b" }
-        val stream = requests.create("events", "user")
+        val (stream, streamToken) = requests.create("events", "user")
+        assertEquals("a +&b", streamToken)
         assertEquals("text/event-stream", stream.header("Accept"))
         assertEquals("/api/__transmit/events", stream.url.encodedPath)
         assertEquals("user", stream.url.queryParameter("uid"))
         assertEquals("a +&b", stream.url.queryParameter("access_token"))
         assertEquals("Bearer a +&b", stream.header("Authorization"))
-        val post = requests.create("subscribe", "user", "a/b")
+        val post = requests.create("subscribe", "user", "a/b").first
         val buffer = okio.Buffer(); post.body!!.writeTo(buffer)
         assertEquals(buildJsonObject { put("uid", "user"); put("channel", "a/b") }, Json.parseToJsonElement(buffer.readUtf8()))
         assertNull(post.header("Accept"))
-        assertNull(requests.create("unsubscribe", "user", "a/b").header("Accept"))
+        assertNull(requests.create("unsubscribe", "user", "a/b").first.header("Accept"))
         assertNull(post.url.queryParameter("uid"))
         assertEquals("application/json; charset=utf-8", post.body!!.contentType().toString())
-        val anonymous = Requests("http://localhost/api", "token") { null }.create("events", "user")
+        val anonymous = Requests("http://localhost/api", "token") { null }.create("events", "user").first
         assertNull(anonymous.header("Authorization"))
         assertNull(anonymous.url.queryParameter("token"))
         for (url in listOf("ftp://example.com", "https://u:p@example.com", "https://example.com?q=x", "https://example.com/#a")) {
@@ -116,12 +128,22 @@ class ClientTest {
         runCurrent(); f.transport.event("{\"channel\":\"b\",\"payload\":\"not an integer\"}"); runCurrent()
         assertIs<SerializationException>(decodeError)
         f.transport.post = { throw IOException("offline") }
-        var subscriptionError: Throwable? = null
-        backgroundScope.launch { try { f.client.messages("bad").collect() } catch (e: Throwable) { subscriptionError = e } }
-        runCurrent(); assertEquals("offline", subscriptionError?.message)
+        val received = mutableListOf<JsonElement>()
+        val pending = backgroundScope.launch { f.client.messages("retry-net").collect { received += it } }
+        val waiter = async { f.client.awaitSubscribed("retry-net") }
+        runCurrent()
+        assertTrue(pending.isActive)
+        assertFalse(waiter.isCompleted)
+        assertEquals("offline", f.client.lastError.value?.message)
         f.transport.post = { }
-        val last = backgroundScope.launch { f.client.messages("last").collect() }; runCurrent()
+        f.transport.end(); runCurrent()
+        f.retry(); f.transport.opened(); runCurrent()
+        waiter.await()
+        f.transport.event("{\"channel\":\"retry-net\",\"payload\":7}"); runCurrent()
+        assertEquals(listOf<JsonElement>(JsonPrimitive(7)), received)
+        pending.cancelAndJoin(); runCurrent()
         f.transport.post = { throw IOException("unsubscribe failed") }
+        val last = backgroundScope.launch { f.client.messages("last").collect() }; runCurrent()
         last.cancel(); runCurrent()
         assertEquals(TransmitClient.State.Connected, f.client.state.value)
         f.close()
@@ -339,5 +361,120 @@ class ClientTest {
         owner.cancel()
         val alreadyCancelled = Fixture(this, owner); runCurrent(); alreadyCancelled.client.awaitClosed()
         assertEquals(TransmitClient.State.Closed, alreadyCancelled.client.state.value)
+    }
+
+    @Test fun `subscribe 400 reopens once before succeeding or failing`() = runTest {
+        val f = Fixture(this); f.start()
+        var attempts = 0
+        f.transport.post = {
+            if (++attempts == 1) throw HttpStatusException(400)
+        }
+        val firstUid = f.client.uid
+        val received = mutableListOf<JsonElement>()
+        val consumer = backgroundScope.launch { f.client.messages("recover").collect { received += it } }
+        val waiter = async { f.client.awaitSubscribed("recover") }
+        runCurrent()
+        assertEquals(2, f.transport.sources.size)
+        assertNotEquals(firstUid, f.client.uid)
+        assertFalse(waiter.isCompleted)
+        f.transport.opened(); runCurrent()
+        waiter.await()
+        assertTrue(consumer.isActive)
+        f.transport.event("{\"channel\":\"recover\",\"payload\":\"ok\"}"); runCurrent()
+        assertEquals(listOf<JsonElement>(JsonPrimitive("ok")), received)
+        consumer.cancelAndJoin(); runCurrent()
+
+        f.transport.post = { throw HttpStatusException(400) }
+        val failing = async { runCatching { f.client.messages("still-400").first() } }
+        val failingWaiter = async { runCatching { f.client.awaitSubscribed("still-400") } }
+        runCurrent()
+        f.transport.opened(); runCurrent()
+        assertEquals(400, (failing.await().exceptionOrNull() as HttpStatusException).statusCode)
+        assertEquals(400, (failingWaiter.await().exceptionOrNull() as HttpStatusException).statusCode)
+        f.close()
+    }
+
+    @Test fun `tokenProvider receives rejected token after 401 or 403 on stream and subscribe`() = runTest {
+        val seen = mutableListOf<String?>()
+        var next = "t1"
+        val f = Fixture(this) { rejected ->
+            seen += rejected
+            next
+        }
+        f.client.connect(); runCurrent()
+        assertEquals(listOf<String?>(null), seen)
+        next = "t2"
+        f.transport.fail(401); runCurrent(); f.retry()
+        assertEquals(listOf(null, "t1"), seen)
+        f.transport.fail(500); runCurrent(); f.retry()
+        assertEquals(listOf(null, "t1", null), seen)
+        f.transport.opened(); runCurrent()
+
+        next = "t3"
+        f.transport.post = { throw HttpStatusException(403) }
+        val rejectedSub = async { runCatching { f.client.messages("secret").first() } }
+        runCurrent()
+        assertEquals(403, (rejectedSub.await().exceptionOrNull() as HttpStatusException).statusCode)
+        f.transport.post = { }
+        val okSub = backgroundScope.launch { f.client.messages("open").collect() }
+        runCurrent()
+        assertEquals(listOf(null, "t1", null, null, "t3"), seen)
+        okSub.cancelAndJoin(); runCurrent()
+        f.close()
+    }
+
+    @Test fun `retry policy validates parameters and applies exponential backoff and jitter`() = runTest {
+        assertFailsWith<IllegalArgumentException> { RetryPolicy(initialDelayMillis = -1) }
+        assertFailsWith<IllegalArgumentException> { RetryPolicy(initialDelayMillis = 100, maxDelayMillis = 50) }
+        assertFailsWith<IllegalArgumentException> { RetryPolicy(multiplier = 0.5) }
+        assertFailsWith<IllegalArgumentException> { RetryPolicy(multiplier = Double.POSITIVE_INFINITY) }
+        assertFailsWith<IllegalArgumentException> { RetryPolicy(jitterRatio = -0.1) }
+        assertFailsWith<IllegalArgumentException> { RetryPolicy(jitterRatio = 1.1) }
+
+        val defaultDelays = (0..6).map { RetryPolicy.Default.delayMillis(it) }
+        assertEquals(listOf(1000L, 2000L, 4000L, 8000L, 16000L, 30000L, 30000L), defaultDelays)
+
+        val jittered = RetryPolicy(initialDelayMillis = 1_000, maxDelayMillis = 5_000, multiplier = 2.0, jitterRatio = 0.2)
+        assertEquals(900L, jittered.delayMillis(0) { 0.5 })
+        assertEquals(4_000L, jittered.delayMillis(10) { 1.0 })
+        val sample = jittered.delayMillis(1)
+        assertTrue(sample in 1_600L..2_000L)
+
+        val waits = mutableListOf<Long>()
+        val f = Fixture(this, retryPolicy = RetryPolicy(initialDelayMillis = 50, maxDelayMillis = 120, multiplier = 2.0))
+        f.client.connect(); runCurrent()
+        repeat(3) { f.transport.fail(500); runCurrent(); waits += f.waits.last(); f.retry() }
+        assertEquals(listOf(50L, 100L, 120L), waits)
+        f.close()
+    }
+
+    @Test fun `public test seam constructor exposes dispatcher retry policy and delay`() = runBlocking {
+        val server = okhttp3.mockwebserver.MockWebServer(); server.start()
+        try {
+            server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(401))
+            server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(401))
+            val waits = java.util.concurrent.CopyOnWriteArrayList<Long>()
+            val rejectedArgs = java.util.concurrent.CopyOnWriteArrayList<String?>()
+            val policy = RetryPolicy(initialDelayMillis = 25, maxDelayMillis = 50, multiplier = 2.0)
+            val custom = TransmitClient(
+                baseUrl = server.url("/").toString(),
+                dispatcher = Dispatchers.IO,
+                retryPolicy = policy,
+                waitForRetry = { waits += it },
+                tokenProvider = { rejected -> rejectedArgs += rejected; if (rejected == null) "bad" else "good" },
+            )
+            custom.connect()
+            withTimeout(5_000) { while (waits.isEmpty()) delay(10) }
+            assertEquals(listOf(25L), waits.toList())
+            assertNull(rejectedArgs.first())
+            assertTrue("bad" in rejectedArgs)
+            custom.close(); custom.awaitClosed()
+
+            val defaults = TransmitClient(baseUrl = server.url("/").toString(), dispatcher = Dispatchers.IO)
+            defaults.connect()
+            defaults.close(); defaults.awaitClosed()
+        } finally {
+            server.shutdown()
+        }
     }
 }

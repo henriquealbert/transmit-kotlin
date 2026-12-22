@@ -2,6 +2,8 @@ package io.github.henriquealbert.transmit
 
 import java.io.IOException
 import java.util.UUID
+import kotlin.math.pow
+import kotlin.random.Random
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -13,12 +15,39 @@ import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 
+/** Controls exponential backoff delays between reconnection attempts. */
+data class RetryPolicy(
+    val initialDelayMillis: Long = 1_000L,
+    val maxDelayMillis: Long = 30_000L,
+    val multiplier: Double = 2.0,
+    val jitterRatio: Double = 0.0,
+) {
+    init {
+        require(initialDelayMillis >= 0L) { "initialDelayMillis must be non-negative" }
+        require(maxDelayMillis >= initialDelayMillis) { "maxDelayMillis must be >= initialDelayMillis" }
+        require(multiplier >= 1.0 && multiplier.isFinite()) { "multiplier must be finite and >= 1.0" }
+        require(jitterRatio in 0.0..1.0) { "jitterRatio must be in 0.0..1.0" }
+    }
+
+    internal fun delayMillis(attempt: Int, random: () -> Double = { Random.nextDouble() }): Long {
+        val base = (initialDelayMillis * multiplier.pow(attempt)).coerceAtMost(maxDelayMillis.toDouble()).toLong()
+        if (jitterRatio == 0.0) return base
+        val factor = 1.0 - jitterRatio * random()
+        return (base * factor).toLong().coerceIn(0L, maxDelayMillis)
+    }
+
+    companion object {
+        val Default = RetryPolicy()
+    }
+}
+
 /** AdonisJS Transmit client. Retain while collecting messages and explicitly [close] its owner. */
 class TransmitClient internal constructor(
     private val requests: Requests,
     private val transport: Transport,
     dispatcher: CoroutineDispatcher,
     lifecycleScope: CoroutineScope? = null,
+    private val retryPolicy: RetryPolicy = RetryPolicy.Default,
     private val waitForRetry: suspend (Long) -> Unit,
 ) : AutoCloseable {
     constructor(
@@ -26,7 +55,14 @@ class TransmitClient internal constructor(
         tokenQueryParameter: String? = null,
         client: OkHttpClient? = null,
         tokenProvider: suspend () -> String? = { null },
-    ) : this(Requests(baseUrl, tokenQueryParameter, tokenProvider), OkHttpTransport(client), Dispatchers.IO, null, { delay(it) })
+    ) : this(
+        requests = Requests(baseUrl, tokenQueryParameter) { tokenProvider() },
+        transport = OkHttpTransport(client),
+        dispatcher = Dispatchers.IO,
+        lifecycleScope = null,
+        retryPolicy = RetryPolicy.Default,
+        waitForRetry = { delay(it) },
+    )
 
     /** Binds cleanup to an owner's cancellation while retaining an independently closeable client. */
     constructor(
@@ -35,7 +71,33 @@ class TransmitClient internal constructor(
         tokenQueryParameter: String? = null,
         client: OkHttpClient? = null,
         tokenProvider: suspend () -> String? = { null },
-    ) : this(Requests(baseUrl, tokenQueryParameter, tokenProvider), OkHttpTransport(client), Dispatchers.IO, lifecycleScope, { delay(it) })
+    ) : this(
+        requests = Requests(baseUrl, tokenQueryParameter) { tokenProvider() },
+        transport = OkHttpTransport(client),
+        dispatcher = Dispatchers.IO,
+        lifecycleScope = lifecycleScope,
+        retryPolicy = RetryPolicy.Default,
+        waitForRetry = { delay(it) },
+    )
+
+    /** Exposes dispatcher, retry policy, retry-delay seam, and rejection-aware token provider. */
+    constructor(
+        baseUrl: String,
+        dispatcher: CoroutineDispatcher,
+        retryPolicy: RetryPolicy = RetryPolicy.Default,
+        waitForRetry: suspend (Long) -> Unit = { delay(it) },
+        lifecycleScope: CoroutineScope? = null,
+        tokenQueryParameter: String? = null,
+        client: OkHttpClient? = null,
+        tokenProvider: suspend (rejectedToken: String?) -> String? = { null },
+    ) : this(
+        requests = Requests(baseUrl, tokenQueryParameter, tokenProvider),
+        transport = OkHttpTransport(client),
+        dispatcher = dispatcher,
+        lifecycleScope = lifecycleScope,
+        retryPolicy = retryPolicy,
+        waitForRetry = waitForRetry,
+    )
 
     enum class State { Idle, Connecting, Connected, Reconnecting, AuthenticationFailed, Closed }
 
@@ -52,13 +114,15 @@ class TransmitClient internal constructor(
     private val commands = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val channels = mutableMapOf<String, MutableMap<UUID, Channel<JsonElement>>>()
     private val subscribed = mutableSetOf<String>()
+    private val subscribe400Retried = mutableSetOf<String>()
     // Registered before enqueueing so an in-flight POST can settle its waiters immediately.
     private val subscriptionWaiters = mutableMapOf<String, MutableSet<CompletableDeferred<Unit>>>()
     private var source: EventSource? = null
     private var retry: Job? = null
     private var generation = 0L
-    private var retryMillis = 1_000L
+    private var retryAttempt = 0
     private var authenticationFailures = 0
+    private var rejectedToken: String? = null
     private val worker = scope.launch(start = CoroutineStart.UNDISPATCHED) {
         try {
             for (command in commands) command()
@@ -98,6 +162,7 @@ class TransmitClient internal constructor(
                 channels[channel]?.remove(id)
                 if (channels[channel]?.isEmpty() == true) {
                     channels.remove(channel)
+                    subscribe400Retried.remove(channel)
                     for (receipt in endingWaiters) receipt.completeExceptionally(CancellationException("Subscription ended: $channel"))
                     reconcile(channel)
                 }
@@ -163,12 +228,15 @@ class TransmitClient internal constructor(
         if (source != null || retry != null || state.value == State.AuthenticationFailed) return
         transition(if (state.value == State.Idle) State.Connecting else State.Reconnecting)
         val epoch = ++generation
+        val rejected = rejectedToken
+        rejectedToken = null
         try {
-            val request = requests.create("events", uid)
+            val (request, usedToken) = requests.create("events", uid, rejectedToken = rejected)
             source = transport.open(request, object : EventSourceListener() {
                 override fun onOpen(eventSource: EventSource, response: Response) { enqueue(epoch) {
                     authenticationFailures = 0
-                    retryMillis = 1_000
+                    retryAttempt = 0
+                    rejectedToken = null
                     mutableError.value = null
                     transition(State.Connected)
                     for (channel in channels.keys.toList()) reconcile(channel)
@@ -181,8 +249,9 @@ class TransmitClient internal constructor(
                 } }
                 override fun onClosed(eventSource: EventSource) { enqueue(epoch) { scheduleRetry() } }
                 override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) { enqueue(epoch) {
-                    failed(if (response != null && !response.isSuccessful) HttpStatusException(response.code)
-                        else t ?: IOException("SSE stream failed"))
+                    val error = if (response != null && !response.isSuccessful) HttpStatusException(response.code)
+                        else t ?: IOException("SSE stream failed")
+                    failed(error, usedToken)
                 } }
             })
         } catch (error: Exception) {
@@ -195,9 +264,11 @@ class TransmitClient internal constructor(
         commands.trySend { if (epoch == generation) action() }
     }
 
-    private fun failed(error: Throwable) {
+    private fun failed(error: Throwable, usedToken: String? = null) {
         mutableError.value = error
-        authenticationFailures = if (error is HttpStatusException && error.statusCode in listOf(401, 403)) authenticationFailures + 1 else 0
+        val authError = error is HttpStatusException && (error.statusCode == 401 || error.statusCode == 403)
+        if (authError) rejectedToken = usedToken
+        authenticationFailures = if (authError) authenticationFailures + 1 else 0
         if (authenticationFailures >= 3) {
             disconnect()
             transition(State.AuthenticationFailed)
@@ -221,8 +292,7 @@ class TransmitClient internal constructor(
     private fun scheduleRetry() {
         disconnect()
         transition(State.Reconnecting)
-        val wait = retryMillis
-        retryMillis = (retryMillis * 2).coerceAtMost(30_000)
+        val wait = retryPolicy.delayMillis(retryAttempt++)
         retry = scope.launch {
             waitForRetry(wait)
             commands.send { retry = null; start() }
@@ -232,16 +302,30 @@ class TransmitClient internal constructor(
     private suspend fun reconcile(channel: String) {
         if (state.value != State.Connected) return
         if (channel in channels && channel !in subscribed) {
+            var usedToken: String? = null
             try {
-                transport.send(requests.create("subscribe", uid, channel))
+                val (request, token) = requests.create("subscribe", uid, channel, rejectedToken = rejectedToken)
+                usedToken = token
+                rejectedToken = null
+                transport.send(request)
+                subscribe400Retried.remove(channel)
                 subscribed.add(channel)
                 finishWaiters(channel)
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                finish(channel, error)
+                if (error is HttpStatusException) {
+                    if (error.statusCode == 401 || error.statusCode == 403) rejectedToken = usedToken
+                    if (error.statusCode == 400 && subscribe400Retried.add(channel)) {
+                        disconnect()
+                        start()
+                    } else finish(channel, error)
+                } else {
+                    mutableError.value = error
+                }
             }
         } else if (channel !in channels && subscribed.remove(channel)) {
-            try { transport.send(requests.create("unsubscribe", uid, channel)) }
+            subscribe400Retried.remove(channel)
+            try { transport.send(requests.create("unsubscribe", uid, channel).first) }
             catch (error: Exception) { if (error is CancellationException) throw error }
         }
     }
@@ -257,6 +341,7 @@ class TransmitClient internal constructor(
     }
 
     private fun finish(channel: String, error: Throwable? = null) {
+        subscribe400Retried.remove(channel)
         val consumers = channels.remove(channel)?.values
         // Ending a collector can immediately start a replacement and register a new waiter.
         finishWaiters(channel, error ?: CancellationException("Subscription ended: $channel"))
